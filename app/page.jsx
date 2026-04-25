@@ -21,28 +21,134 @@ export default function Home() {
   const [wakeWord, setWakeWord] = useState(null)
   const [showSettings, setShowSettings] = useState(false)
   const [wakeWordActive, setWakeWordActive] = useState(false)
+  const [wakeWordInitialized, setWakeWordInitialized] = useState(false)
   const [voiceSettings, setVoiceSettings] = useState(null)
   const errorRef = useRef(null)
   const wakeRecognitionRef = useRef(null)
+  const isListeningRef = useRef(false)
+  const isLoadingRef = useRef(false)
+  const wakeWordRef = useRef(DEFAULT_WAKE_WORD)
+  const voiceEnabledRef = useRef(true)
+  const voiceSettingsRef = useRef(null)
+  const wakeWordActiveRef = useRef(false)
+  const sendToAIRef = useRef(null)
 
   useEffect(() => {
     errorRef.current = error
   }, [error])
 
   useEffect(() => {
-    setRecognitionSupported(isRecognitionSupported())
-  }, [])
+    isListeningRef.current = isListening
+  }, [isListening])
 
   useEffect(() => {
-    const stored = localStorage.getItem('nova_wake_word')
-    setWakeWord(stored || DEFAULT_WAKE_WORD)
+    isLoadingRef.current = isLoading
+  }, [isLoading])
+
+  useEffect(() => {
+    voiceEnabledRef.current = voiceEnabled
+  }, [voiceEnabled])
+
+  useEffect(() => {
+    voiceSettingsRef.current = voiceSettings
+  }, [voiceSettings])
+
+  useEffect(() => {
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition
+    setRecognitionSupported(!!SpeechRecognition)
+
+    if (SpeechRecognition && !wakeWordInitialized && sendToAIRef.current) {
+      setTimeout(() => initWakeWord(), 500)
+    }
   }, [])
+
+  const initWakeWord = useCallback(async () => {
+    if (wakeWordInitialized || !recognitionSupported || !sendToAIRef.current) return
+
+    try {
+      const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition
+      if (!SpeechRecognition) return
+
+      const wakeRecognition = new SpeechRecognition()
+      wakeRecognition.continuous = true
+      wakeRecognition.interimResults = true
+      wakeRecognition.lang = 'en-US'
+      wakeRecognition.maxAlternatives = 1
+
+      wakeRecognition.onresult = (event) => {
+        let transcript = ''
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          if (event.results[i].isFinal) {
+            transcript += event.results[i][0].transcript
+          }
+        }
+        transcript = transcript.toLowerCase().trim()
+        
+        const currentWakeWord = wakeWordRef.current || DEFAULT_WAKE_WORD
+        if (!isListeningRef.current && !isLoadingRef.current && transcript.includes(currentWakeWord.toLowerCase())) {
+          if (voiceEnabledRef.current) {
+            speak('Yes, how can I help you?', voiceSettingsRef.current || undefined).catch(() => {})
+          }
+          
+          setTimeout(() => {
+            errorRef.current = null
+            initSpeechRecognition({
+              onResult: (transcript) => {
+                if (transcript && sendToAIRef.current) {
+                  sendToAIRef.current(transcript)
+                }
+              },
+              onError: (err) => {
+                errorRef.current = err
+                setError(err)
+                setIsListening(false)
+                isListeningRef.current = false
+              },
+              onEnd: () => {
+                setIsListening(false)
+                isListeningRef.current = false
+              },
+            })
+            startListening()
+            setIsListening(true)
+            isListeningRef.current = true
+          }, voiceEnabledRef.current ? 1500 : 0)
+        }
+      }
+
+      wakeRecognition.onerror = () => {}
+
+      wakeRecognition.onend = () => {
+        if (wakeWordActiveRef.current && !isListeningRef.current && !isLoadingRef.current && wakeRecognitionRef.current) {
+          try {
+            wakeRecognitionRef.current.start()
+          } catch {}
+        }
+      }
+
+      wakeRecognitionRef.current = wakeRecognition
+      wakeWordActiveRef.current = true
+      setWakeWordActive(true)
+
+      await wakeRecognition.start()
+      setWakeWordInitialized(true)
+    } catch (e) {
+      console.error('Failed to start wake word listener:', e)
+    }
+  }, [recognitionSupported, wakeWordInitialized])
 
   useEffect(() => {
     const storedVoice = localStorage.getItem('nova_voice_settings')
     if (storedVoice) {
-      setVoiceSettings(JSON.parse(storedVoice))
+      const parsed = JSON.parse(storedVoice)
+      setVoiceSettings(parsed)
+      voiceSettingsRef.current = parsed
     }
+
+    const stored = localStorage.getItem('nova_wake_word')
+    const savedWakeWord = stored || DEFAULT_WAKE_WORD
+    setWakeWord(savedWakeWord)
+    wakeWordRef.current = savedWakeWord
   }, [])
 
   useEffect(() => {
@@ -66,97 +172,37 @@ export default function Home() {
     checkApiKey()
   }, [])
 
-  const handleToggleWakeWord = useCallback(() => {
-    if (wakeWordActive) {
-      if (wakeRecognitionRef.current) {
-        try {
-          wakeRecognitionRef.current.stop()
-        } catch {}
-        wakeRecognitionRef.current = null
-      }
-      setWakeWordActive(false)
-    } else {
-      if (!recognitionSupported) {
-        setError('Speech recognition not supported')
-        return
-      }
-
-      const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition
-      if (!SpeechRecognition) {
-        setError('Speech recognition not supported')
-        return
-      }
-
-      const wakeRecognition = new SpeechRecognition()
-      wakeRecognition.continuous = true
-      wakeRecognition.interimResults = true
-      wakeRecognition.lang = 'en-US'
-      wakeRecognition.maxAlternatives = 1
-
-      wakeRecognition.onresult = (event) => {
-        let transcript = ''
-        for (let i = event.resultIndex; i < event.results.length; i++) {
-          if (event.results[i].isFinal) {
-            transcript += event.results[i][0].transcript
-          }
-        }
-        transcript = transcript.toLowerCase().trim()
-        
-        if (!isListening && !isLoading && transcript.includes(wakeWord.toLowerCase())) {
-          handleWakeWordDetected()
-        }
-      }
-
-      wakeRecognition.onerror = () => {}
-
-      wakeRecognition.onend = () => {
-        if (wakeWordActive && !isListening && !isLoading && wakeRecognitionRef.current) {
-          try {
-            wakeRecognitionRef.current.start()
-          } catch {}
-        }
-      }
-
-      wakeRecognitionRef.current = wakeRecognition
-      setWakeWordActive(true)
-
-      try {
-        wakeRecognition.start()
-      } catch (e) {
-        setError('Failed to start wake word listener')
-        setWakeWordActive(false)
-      }
-    }
-  }, [wakeWordActive, wakeWord, recognitionSupported, isListening, isLoading])
-
   const handleWakeWordDetected = useCallback(() => {
-    if (isListening || isLoading) return
+    if (isListeningRef.current || isLoadingRef.current) return
     
-    if (voiceEnabled) {
-      speak('Yes, how can I help you?', voiceSettings || undefined).catch(() => {})
+    if (voiceEnabledRef.current) {
+      speak('Yes, how can I help you?', voiceSettingsRef.current || undefined).catch(() => {})
     }
     
     setTimeout(() => {
       errorRef.current = null
       initSpeechRecognition({
         onResult: (transcript) => {
-          if (transcript) {
-            sendToAI(transcript)
+          if (transcript && sendToAIRef.current) {
+            sendToAIRef.current(transcript)
           }
         },
         onError: (err) => {
           errorRef.current = err
           setError(err)
           setIsListening(false)
+          isListeningRef.current = false
         },
         onEnd: () => {
           setIsListening(false)
+          isListeningRef.current = false
         },
       })
       startListening()
       setIsListening(true)
-    }, voiceEnabled ? 1500 : 0)
-  }, [isListening, isLoading, voiceEnabled])
+      isListeningRef.current = true
+    }, voiceEnabledRef.current ? 1500 : 0)
+  }, [])
 
   const sendToAI = useCallback(async (text) => {
     if (!text.trim() || text.trim().length === 0) return
@@ -171,6 +217,7 @@ export default function Home() {
     setMessages((prev) => [...prev, userMessage])
 
     setIsLoading(true)
+    isLoadingRef.current = true
     setError(null)
 
     try {
@@ -199,8 +246,8 @@ export default function Home() {
 
       setMessages((prev) => [...prev, aiMessage])
 
-      if (voiceEnabled) {
-        speak(data.message, voiceSettings || undefined).catch(console.error)
+      if (voiceEnabledRef.current) {
+        speak(data.message, voiceSettingsRef.current || undefined).catch(console.error)
       }
     } catch (err) {
       errorRef.current = err.message
@@ -208,13 +255,17 @@ export default function Home() {
       console.error('AI error:', err)
     } finally {
       setIsLoading(false)
+      isLoadingRef.current = false
     }
-  }, [messages, voiceEnabled, voiceSettings])
+  }, [messages])
+
+  sendToAIRef.current = sendToAI
 
   const handleMicClick = useCallback(() => {
     if (isListening) {
       stopListening()
       setIsListening(false)
+      isListeningRef.current = false
     } else {
       if (!recognitionSupported) {
         setError('Speech recognition is not supported in this browser')
@@ -233,14 +284,17 @@ export default function Home() {
           errorRef.current = err
           setError(err)
           setIsListening(false)
+          isListeningRef.current = false
         },
         onEnd: () => {
           setIsListening(false)
+          isListeningRef.current = false
         },
       })
 
       const started = startListening()
       setIsListening(started)
+      isListeningRef.current = started
     }
   }, [isListening, recognitionSupported, sendToAI])
 
@@ -252,9 +306,26 @@ export default function Home() {
     setShowSettings(true)
   }, [])
 
+  const handleToggleWakeWord = useCallback(() => {
+    if (wakeWordActiveRef.current) {
+      if (wakeRecognitionRef.current) {
+        try {
+          wakeRecognitionRef.current.stop()
+        } catch {}
+        wakeRecognitionRef.current = null
+      }
+      wakeWordActiveRef.current = false
+      setWakeWordActive(false)
+      setWakeWordInitialized(false)
+    } else {
+      initWakeWord()
+    }
+  }, [initWakeWord])
+
   const handleSaveWakeWord = useCallback((newWakeWord) => {
     localStorage.setItem('nova_wake_word', newWakeWord)
     setWakeWord(newWakeWord)
+    wakeWordRef.current = newWakeWord
     
     if (wakeRecognitionRef.current) {
       try {
@@ -267,6 +338,7 @@ export default function Home() {
   const handleSaveVoiceSettings = useCallback((newVoiceSettings) => {
     localStorage.setItem('nova_voice_settings', JSON.stringify(newVoiceSettings))
     setVoiceSettings(newVoiceSettings)
+    voiceSettingsRef.current = newVoiceSettings
   }, [])
 
   const handleCloseSettings = useCallback(() => {
